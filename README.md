@@ -44,7 +44,14 @@ Now, let's train a "baby GPT" model on your Mac's GPU:
 python train.py configs/train_gpt2_shakespeare.py
 ```
 
-This trains a 6-layer, 6-head, 384-dim model (30M parameters, most of them in the 50K-token embedding) with a context of 256 tokens. On an M5 Max it runs at about 58K tokens/second and finishes 600 iterations in under 4 minutes (an RTX 5090 with MLX's CUDA backend does about 185K tokens/second). The best validation loss is 4.80 at iteration 350, after which the model starts to overfit: tiny shakespeare is only about 300K BPE tokens. Only the best checkpoint is written to `gpt2_shakespeare_pretrain/`.
+This trains a 6-layer, 6-head, 384-dim model (30M parameters, most of them in the 50K-token embedding) with a context of 256 tokens. On an M5 Max it runs at about 58K tokens/second and finishes 600 iterations in under 4 minutes (an RTX 5090 with MLX's CUDA backend does about 185K tokens/second). The best validation loss is 4.80 at iteration 350, after which the model starts to overfit: tiny shakespeare is only about 300K BPE tokens.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/shakespeare_loss_dark.png">
+  <img alt="Train and val loss. From scratch, val loss falls from 10.84 to a best of 4.80 at iteration 350 while train loss keeps falling to 2.93. Finetuning GPT-2, val loss falls from 3.98 to 3.34 in 20 iterations." src="assets/shakespeare_loss_light.png">
+</picture>
+
+The curves show the loss on 200 train and 200 val batches at each eval, with dropout off. To redraw them from your own runs, save the output of `train.py` and run `python assets/plot_loss.py scratch.log finetune.log`. Only the best checkpoint is written to `gpt2_shakespeare_pretrain/`.
 
 Once the training finishes we can sample from the best model by pointing the sampling script at this directory:
 ```bash
