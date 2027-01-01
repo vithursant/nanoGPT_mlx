@@ -7,3 +7,4 @@ tqdm
 tensorboardX # optional logging
 datasets>=2.19 # only for data/openwebtext/prepare.py
 pytest # only for tests/
+matplotlib # only for assets/plot_loss.py
