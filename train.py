@@ -1,232 +1,266 @@
-import os
-import math
-import time
+"""
+Train a GPT model on a single Apple silicon Mac with MLX.
+
+$ python train.py configs/train_gpt2_shakespeare.py
+$ python train.py configs/train_gpt2_owt.py --batch_size=4 --gradient_accumulation_steps=128
+"""
+
 import json
+import math
+import os
+import time
+from functools import partial
 
-import numpy as np
-from typing import List
-
-import mlx
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten, tree_map
+import numpy as np
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
-from model import GPTConfig, GPT
-from optimizer import AdamW
-from tboard_utils import init_tensorboard, get_tensorboard
+from model import GPT, GPTConfig
+from optimizer import configure_optimizer, lr_schedule
 
-
+# -----------------------------------------------------------------------------
+# default config values designed to train a gpt2 (124M) on OpenWebText
+# I/O
+out_dir = 'gpt2_openwebtext_pretrain'
+eval_interval = 250
+log_interval = 10
+eval_iters = 200
+eval_only = False # if True, script exits right after the first eval
+always_save_checkpoint = False # if True, always save a checkpoint after each eval
+init_from = 'scratch' # 'scratch' or 'resume' or 'gpt2*'
+tensorboard_log = True # log to tensorboard (needs tensorboardX)
+# data
+dataset = 'openwebtext'
+gradient_accumulation_steps = 512 # used to simulate larger batch sizes
+batch_size = 1 # micro-batch size
+context_size = 1024
 # model
 n_layer = 12
 n_head = 12
 n_embd = 768
 dropout = 0.0 # for pretraining 0 is good, for finetuning try 0.1+
 bias = False # do we use bias inside LayerNorm and Linear layers?
-d_type = 'float32'
-
+d_type = 'float32' # parameter dtype: 'float32' or 'bfloat16'
 # adamw optimizer
-learning_rate = 6.0e-4 # max learning rate
-min_lr = 6.0e-5
+learning_rate = 6e-4 # max learning rate
 num_iters = 600000 # total number of training iterations
-warmup_pct = 0.1
-warmup_iters = 2000
-lr_decay_iters = 600000
 weight_decay = 1e-1
 beta1 = 0.9
 beta2 = 0.95
-meta_vocab_size = None
-
-# dataset
-dataset = 'openwebtext'
-batch_size = 1
-gradient_accumulation_steps = 512
-context_size = 1024
-
-# eval
-save_interval = 1
-eval_interval = 10
-log_interval = 10
-eval_only = False
-out_dir = 'gpt2_openwebtext_pretrain'
-
+grad_clip = 1.0 # clip gradients at this value, or disable if == 0.0
+# learning rate decay settings
+warmup_iters = 2000 # how many steps to warm up for
+lr_decay_iters = 600000 # should be ~= num_iters per Chinchilla
+min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
+# system
+seed = 1337
+compile = True # use mx.compile for the training step
 # -----------------------------------------------------------------------------
 config_keys = [k for k,v in globals().items() if not k.startswith('_') and isinstance(v, (int, float, bool, str))]
 exec(open('configurator.py').read()) # overrides from command line or config file
 config = {k: globals()[k] for k in config_keys} # will be useful for logging
 # -----------------------------------------------------------------------------
 
-# Load vocab and dataset:
+tokens_per_iter = gradient_accumulation_steps * batch_size * context_size
+print(f"tokens per iteration will be: {tokens_per_iter:,}")
+
+os.makedirs(out_dir, exist_ok=True)
+mx.random.seed(seed)
+np.random.seed(seed)
+
+# checkpoint paths
+ckpt_path = os.path.join(out_dir, 'ckpt.safetensors')
+ckpt_config_path = os.path.join(out_dir, 'config.json')
+optimizer_path = os.path.join(out_dir, 'optimizer.safetensors')
+train_state_path = os.path.join(out_dir, 'train_state.json')
+
 # poor man's data loader
 data_dir = os.path.join('data', dataset)
-train_data = np.memmap(os.path.join(data_dir, 'train.bin'), dtype=np.uint16, mode='r')
-val_data = np.memmap(os.path.join(data_dir, 'val.bin'), dtype=np.uint16, mode='r')
-
-# model save path
-save_model_path = os.path.join(out_dir, out_dir + '.npz')
-save_model_config_path = os.path.join(out_dir, out_dir + '.json')
-
-# initialize tboard logging:
-os.makedirs(out_dir, exist_ok=True)
-tboard_dir = os.path.join(out_dir, "tboard_log")
-init_tensorboard(tboard_dir)
-
 
 def get_batch(split):
-    data = train_data if split == 'train' else val_data
+    # recreate np.memmap every batch to avoid a memory leak, as per
+    # https://stackoverflow.com/questions/45132940/numpy-memmap-memory-usage-want-to-iterate-once/61472122#61472122
+    data = np.memmap(os.path.join(data_dir, f'{split}.bin'), dtype=np.uint16, mode='r')
     ix = np.random.randint(len(data) - context_size, size=(batch_size,))
-    x = mx.stack([(mx.array(data[i:i+context_size])) for i in ix]).astype(mx.int64)
-    y = mx.stack([(mx.array(data[i+1:i+1+context_size])) for i in ix]).astype(mx.int64)
-    return x, y
+    x = np.stack([data[i:i+context_size] for i in ix]).astype(np.int32)
+    y = np.stack([data[i+1:i+1+context_size] for i in ix]).astype(np.int32)
+    return mx.array(x), mx.array(y)
 
+# attempt to derive vocab_size from the dataset
+meta_path = os.path.join(data_dir, 'meta.json')
+meta_vocab_size = None
+if os.path.exists(meta_path):
+    with open(meta_path) as f:
+        meta_vocab_size = json.load(f)['vocab_size']
+    print(f"found vocab_size = {meta_vocab_size} (inside {meta_path})")
 
-def print_loss(optimizer, iteration_count, average_loss, tic):
-    toc = time.perf_counter()
-    print(
-        f"iter {iteration_count}: train loss {average_loss:.3f}, "
-        f"it/sec {1.0 / (toc - tic):.3f}, "
-        f"lr {optimizer.learning_rate.item():.9f}"
-    )
-    return toc
-
-
-def update_learning_rate(it):
-    if it < warmup_iters:
-        return learning_rate * it / warmup_iters
-    if it > lr_decay_iters:
-        return min_lr
-    decay_ratio = (it - warmup_iters) / (
-        lr_decay_iters - warmup_iters
-    )
-    assert 0 <= decay_ratio <= 1
-    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
-    new_lr = min_lr + coeff * (learning_rate - min_lr)
-    return new_lr
-    
-
-def log_tboard_dict(log_dict, itr, pre, post=''):
-    writer = get_tensorboard()
-    for k, v in log_dict.items():
-        writer.add_scalar(f'{pre}/{k}{post}', v, itr)
-
-
-def main():
-    # model init
-    model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=context_size,
-                    bias=bias, vocab_size=None, dropout=dropout) # start with model_args from command line
-
-    # initialize model:
+# model init
+iter_num = 0
+best_val_loss = 1e9
+model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=context_size,
+                  bias=bias, vocab_size=None, dropout=dropout) # start with model_args from command line
+if init_from == 'scratch':
+    print("Initializing a new model from scratch")
     if meta_vocab_size is None:
         print("defaulting to vocab_size of GPT-2 to 50304 (50257 rounded up for efficiency)")
     model_args['vocab_size'] = meta_vocab_size if meta_vocab_size is not None else 50304
-    gptconf = GPTConfig(**model_args)
-    model = GPT(gptconf)
-    print(model)
+    model = GPT(GPTConfig(**model_args))
+elif init_from == 'resume':
+    print(f"Resuming training from {out_dir}")
+    with open(ckpt_config_path) as f:
+        ckpt_args = json.load(f)
+    # force these config attributes to be equal otherwise we can't even resume training;
+    # the rest of the attributes (e.g. dropout) can stay as desired from command line
+    for k in ['n_layer', 'n_head', 'n_embd', 'block_size', 'bias', 'vocab_size']:
+        model_args[k] = ckpt_args[k]
+    model = GPT(GPTConfig(**model_args))
+    model.load_weights(ckpt_path)
+    with open(train_state_path) as f:
+        train_state = json.load(f)
+    iter_num = train_state['iter_num']
+    best_val_loss = train_state['best_val_loss']
+elif init_from.startswith('gpt2'):
+    print(f"Initializing from OpenAI GPT-2 weights: {init_from}")
+    model = GPT.from_pretrained(init_from, dict(dropout=dropout))
+    for k in ['n_layer', 'n_head', 'n_embd', 'block_size', 'bias', 'vocab_size']:
+        model_args[k] = getattr(model.config, k)
+else:
+    raise ValueError(f"Unknown init_from: {init_from}")
 
-    weights = tree_map(lambda p: p.astype(getattr(mx, d_type)), model.parameters())
-    model.update(weights)
+# crop down the model block size if desired, using model surgery
+if context_size < model.config.block_size:
+    model.wpe.weight = model.wpe.weight[:context_size]
+    model.config.block_size = context_size
+    model_args['block_size'] = context_size
 
-    mx.eval(model.parameters())
-    nparams = sum(
-        x.size for k, x in tree_flatten(model.parameters()) if "embedding" not in k
-    )
-    print(f"Training a transformer with {nparams / 1024**2:.3f} M parameters")
+model.update(tree_map(lambda p: p.astype(getattr(mx, d_type)), model.parameters()))
+mx.eval(model.parameters())
+print(f"number of parameters: {model.num_params() / 1e6:.2f}M")
 
-
-    def loss_fn(model, x, y, reduce=True):
-        logits = model(x)
-        losses = nn.losses.cross_entropy(
-            logits.reshape(-1, logits.shape[-1]), y.reshape(-1)
-        )
-        return mx.mean(losses) if reduce else mx.mean(losses, axis=(-1, -2))
-
-
-    # setup optimizer
-    optimizer = AdamW(learning_rate=learning_rate, 
-                            betas=[beta1, beta2], 
-                            weight_decay=weight_decay)
-    loss_and_grad_fn = nn.value_and_grad(model, loss_fn)
+# optimizer
+schedule = lr_schedule(learning_rate, min_lr, warmup_iters, lr_decay_iters)
+optimizer = configure_optimizer(schedule, weight_decay, [beta1, beta2])
+optimizer.init(model.trainable_parameters())
+if init_from == 'resume':
+    optimizer.state = tree_unflatten(list(mx.load(optimizer_path).items()))
+mx.eval(optimizer.state)
 
 
-    def step(inputs, targets, gradient_accumulation_steps):
-        # gradient accumulation
-        accumulated_grads = tree_map(
-                    lambda x: mx.zeros_like(x), model.parameters()
-                )
-        accumulated_loss = 0.0
-        for micro_step in range(gradient_accumulation_steps):
-            loss, grads = loss_and_grad_fn(model, X, Y)
+def loss_fn(model, x, y):
+    logits, _ = model(x)
+    return nn.losses.cross_entropy(logits, y, reduction='mean')
 
-            accumulated_grads = tree_map(
-                lambda acc, new: acc + new * (1.0 / gradient_accumulation_steps),
-                accumulated_grads,
-                grads,
-            )
+loss_and_grad_fn = nn.value_and_grad(model, loss_fn)
 
-            tree_map(
-                lambda grad: mx.eval(grad),
-                accumulated_grads,
-            )
+# mx.random.state is part of the state so that dropout draws fresh randomness inside compiled functions
+state = [model.state, optimizer.state, mx.random.state]
 
-            accumulated_loss += loss.item()
+def _micro_step(x, y):
+    return loss_and_grad_fn(model, x, y)
 
-        # scale the loss to account for gradient accumulation
-        loss = mx.array(accumulated_loss / gradient_accumulation_steps) 
+def _update(grads):
+    if grad_clip != 0.0:
+        grads, _ = optim.clip_grad_norm(grads, grad_clip)
+    optimizer.update(model, grads)
 
-        optimizer.update(model, accumulated_grads)
+def _eval_loss(x, y):
+    return loss_fn(model, x, y)
 
-        accumulated_grads = tree_map(
-            lambda x: mx.zeros_like(x), model.parameters()
-        )
-        return loss
+if compile:
+    micro_step = partial(mx.compile, inputs=state, outputs=state)(_micro_step)
+    update = partial(mx.compile, inputs=state, outputs=state)(_update)
+    eval_loss = partial(mx.compile, inputs=state, outputs=state)(_eval_loss)
+else:
+    micro_step, update, eval_loss = _micro_step, _update, _eval_loss
 
-    # fetch the first batch of samples.
-    X, Y = get_batch('train')
-    
-    state = [model.state, optimizer.state]
 
-    tic = time.perf_counter()
-    local_iter_num = 0 # number of iterations in the lifetime of this process
-    iter_num = 0
-    
-    while True:
-        if iter_num == 0 and eval_only:
-            break
+def estimate_loss():
+    # average the loss over eval_iters batches for each split, with dropout off
+    out = {}
+    model.eval()
+    for split in ['train', 'val']:
+        losses = []
+        for _ in range(eval_iters):
+            losses.append(eval_loss(*get_batch(split)))
+        out[split] = mx.stack(losses).mean().item()
+    model.train()
+    return out
 
-        # lr schedule
-        new_lr = update_learning_rate(iter_num)
-        optimizer.set_learning_rate(new_lr)
 
-        # mx.simplify(loss, model.parameters())
-        loss = step(X, Y, gradient_accumulation_steps)
-        # immediately async prefetch next batch while model is doing the forward pass on the GPU
-        X, Y = get_batch('train')
+def save_checkpoint():
+    print(f"saving checkpoint to {out_dir}")
+    model.save_weights(ckpt_path)
+    with open(ckpt_config_path, 'w') as f:
+        json.dump(model_args, f, indent=2)
+    mx.save_safetensors(optimizer_path, dict(tree_flatten(optimizer.state)))
+    with open(train_state_path, 'w') as f:
+        json.dump({'iter_num': iter_num, 'best_val_loss': best_val_loss, 'config': config}, f, indent=2)
 
-        tic = print_loss(optimizer, iter_num, loss.item(), tic)
 
-        mx.eval(state)
+writer = None
+if tensorboard_log:
+    try:
+        from tboard_utils import get_tensorboard, init_tensorboard
+        init_tensorboard(os.path.join(out_dir, 'tboard_log'))
+        writer = get_tensorboard()
+    except ImportError:
+        print("tensorboardX not installed, tensorboard logging disabled")
 
-        if iter_num % log_interval == 0:
-            log_train_dict = {
-                'loss': loss.item(),
-                'lr': new_lr
-            }
-            log_tboard_dict(log_train_dict, iter_num, 'train')
-        
-        if iter_num % save_interval == 0:
-            # save mode weights
-            flat_params = tree_flatten(model.parameters())
-            mx.savez(save_model_path, **dict(flat_params))
-            # save model config
-            with open(save_model_config_path, "w") as f:
-                json.dump(model.config.__dict__, f)
 
-        iter_num += 1
-        local_iter_num += 1
+def log_scalars(values, step, prefix):
+    if writer is not None:
+        for k, v in values.items():
+            writer.add_scalar(f'{prefix}/{k}', v, step)
 
-        # termination conditions
-        if iter_num > num_iters:
-            break
 
-if __name__ == "__main__":
-    main()
+# training loop
+model.train()
+X, Y = get_batch('train') # fetch the very first batch
+t0 = time.perf_counter()
+local_iter_num = 0 # number of iterations in the lifetime of this process
+while True:
+    lr = schedule(mx.array(iter_num)).item()
+
+    # evaluate the loss on train/val sets and write checkpoints
+    if iter_num % eval_interval == 0:
+        losses = estimate_loss()
+        print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        log_scalars({'train_loss': losses['train'], 'val_loss': losses['val'], 'lr': lr}, iter_num, 'eval')
+        if losses['val'] < best_val_loss or always_save_checkpoint:
+            best_val_loss = min(best_val_loss, losses['val'])
+            if iter_num > 0:
+                save_checkpoint()
+    if iter_num == 0 and eval_only:
+        break
+
+    # forward backward update, with gradient accumulation to simulate a larger batch size;
+    # every micro step gets a fresh batch
+    accumulated_grads = None
+    accumulated_loss = mx.array(0.0)
+    for micro_step_i in range(gradient_accumulation_steps):
+        loss, grads = micro_step(X, Y)
+        X, Y = get_batch('train') # fetch the next batch while the GPU works on this one
+        grads = tree_map(lambda g: g / gradient_accumulation_steps, grads)
+        accumulated_grads = grads if accumulated_grads is None else tree_map(mx.add, accumulated_grads, grads)
+        accumulated_loss = accumulated_loss + loss / gradient_accumulation_steps
+        mx.eval(accumulated_grads, accumulated_loss)
+    update(accumulated_grads)
+    mx.eval(state)
+
+    # timing and logging
+    t1 = time.perf_counter()
+    dt = t1 - t0
+    t0 = t1
+    if iter_num % log_interval == 0:
+        lossf = accumulated_loss.item()
+        print(f"iter {iter_num}: loss {lossf:.4f}, time {dt*1000:.2f}ms, "
+              f"tok/sec {tokens_per_iter / dt:,.0f}, lr {lr:.2e}")
+        log_scalars({'loss': lossf, 'lr': lr}, iter_num, 'train')
+    iter_num += 1
+    local_iter_num += 1
+
+    # termination conditions
+    if iter_num > num_iters:
+        break

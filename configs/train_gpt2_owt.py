@@ -1,10 +1,14 @@
-# config for training GPT-2 (124M) on OWT
+# config for training GPT-2 (124M) on OpenWebText
+
+out_dir = 'gpt2_openwebtext_pretrain'
 
 # these make the total batch size be ~0.5M
-# 1 batch size * 1024 block size * 512 gradaccum * 1 M3 Pro = 524,288
-batch_size = 1
-block_size = 1024
-gradient_accumulation_steps = 512
+# 4 batch size * 1024 block size * 128 gradaccum = 524,288
+# a micro-batch of 4 peaks at ~17GB; on a Mac with less memory, lower batch_size
+# and raise gradient_accumulation_steps to keep the same total batch size
+batch_size = 4
+context_size = 1024
+gradient_accumulation_steps = 128
 
 # this makes total number of tokens be 2.47B following Chinchilla optimal scaling (20 tpp).
 num_iters = 4715

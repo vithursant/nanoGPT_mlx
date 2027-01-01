@@ -1,3 +1,7 @@
 __pycache__/
-*.bin
 *.pyc
+*.bin
+.venv/
+data/shakespeare/input.txt
+*_pretrain/
+*_finetune/

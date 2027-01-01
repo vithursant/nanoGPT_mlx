@@ -1,204 +1,19 @@
+"""
+Full definition of a GPT language model in MLX, following nanoGPT's model.py.
+
+References:
+1) the official GPT-2 TensorFlow implementation released by OpenAI:
+https://github.com/openai/gpt-2/blob/master/src/model.py
+2) nanoGPT by Andrej Karpathy:
+https://github.com/karpathy/nanoGPT/blob/master/model.py
+"""
+
 import math
+from dataclasses import dataclass
 
 import mlx.core as mx
 import mlx.nn as nn
-
-from dataclasses import dataclass
-
-import pdb
-
-class LayerNorm(nn.Module):
-    r"""Applies layer normalization [1] on the inputs.
-
-    Computes
-
-    .. math::
-
-        y = \frac{x - E[x]}{\sqrt{Var[x]} + \epsilon} \gamma + \beta,
-
-    where :math:`\gamma` and :math:`\beta` are learned per feature dimension
-    parameters initialized at 1 and 0 respectively.
-
-    [1]: https://arxiv.org/abs/1607.06450
-
-    Args:
-        dims (int): The feature dimension of the input to normalize over
-        eps (float): A small additive constant for numerical stability
-        affine (bool): If True learn an affine transform to apply after the
-            normalization
-    """
-
-    def __init__(self, dims: int, eps: float = 1e-5, affine: bool = True, bias: bool = False):
-        super().__init__()
-        if affine:
-            self.bias = bias
-            if bias:
-                self.bias = mx.zeros((dims,))
-            self.weight = mx.ones((dims,))
-        self.eps = eps
-        self.dims = dims
-
-    def _extra_repr(self):
-        return f"{self.dims}, eps={self.eps}, affine={'weight' in self}, bias={self.bias}"
-
-    def __call__(self, x):
-        means = mx.mean(x, axis=-1, keepdims=True)
-        var = mx.var(x, axis=-1, keepdims=True)
-        x = (x - means) * mx.rsqrt(var + self.eps)
-        if self.bias:
-            return (self.weight * x + self.bias) if "weight" in self else x
-        else:
-            return (self.weight * x) if "weight" in self else x
-
-
-class CausalSelfAttention(nn.Module):
-
-    def __init__(self, config):
-        f"""
-        Initializes the Causal Self-Attention layer.
-
-        Args:
-            config (GPTConfig): An instance of the configuration class
-                specifying the hyperparameters for the Causal Self-Attention layer.
-
-        Attributes:
-            c_attn (nn.Linear): Linear layer for key, query, and value projections.
-            c_proj (nn.Linear): Linear layer for output projection.
-            attn_dropout (nn.Dropout): Dropout layer for attention weights.
-            resid_dropout (nn.Dropout): Dropout layer for residual connections.
-            n_head (int): Number of attention heads.
-            n_embd (int): Dimensionality of the embedding.
-            dropout (float): Dropout probability.
-
-        Notes:
-            - The configuration class should contain the necessary hyperparameters for
-              configuring the Causal Self-Attention layer.
-            - The `c_attn` layer combines key, query, and value projections in a batch.
-            - The `c_proj` layer handles the output projection.
-            - The `attn_dropout` and `resid_dropout` layers apply dropout regularization.
-            - The `n_head`, `n_embd`, and `dropout` attributes store hyperparameter values.
-        """
-        super().__init__()
-        assert config.n_embd % config.n_head == 0
-        # key, query, value projections for all heads, but in a batch
-        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=config.bias)
-
-        # output projection
-        self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
-        # regularization
-        self.attn_dropout = nn.Dropout(config.dropout)
-        self.resid_dropout = nn.Dropout(config.dropout)
-        self.n_head = config.n_head
-        self.n_embd = config.n_embd
-        self.dropout = config.dropout
-
-    def __call__(self, x, mask, cache=None):
-        B, T, C = x.shape # batch size, sequence length, embedding dimensionality (n_embd)
-
-        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
-        query, key, value = mx.split(self.c_attn(x), 3, axis=2)
-        key = key.reshape(B, T, self.n_head, C // self.n_head).transpose(0, 2, 1, 3) # (B, nh, T, hs)
-        query = query.reshape(B, T, self.n_head, C // self.n_head).transpose(0, 2, 1, 3) # (B, nh, T, hs)
-        value = value.reshape(B, T, self.n_head, C // self.n_head).transpose(0, 2, 1, 3) # (B, nh, T, hs)
-
-        if cache is not None:
-            key_cache, value_cache = cache
-            key = mx.concatenate([key_cache, key], axis=2)
-            value = mx.concatenate([value_cache, value], axis=2)
-
-        # manual implementation of attention
-        att = (query @ key.transpose(0, 1, 3, 2)) * (1.0 / math.sqrt(key.shape[3]))
-        mask = mask.reshape(1, 1, T, T)
-        att = mx.where(mask[:,:,:T,:T] == 0, att, float('-1e9'))
-        # y = att @ value # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
-        att = mx.softmax(att.astype(mx.float32), axis=-1).astype(att.dtype)
-        att = self.attn_dropout(att)
-        y = (att @ value).transpose(0, 2, 1, 3).reshape(B, T, C) # re-assemble all head outputs side by side
-
-        # output projection
-        y = self.resid_dropout(self.c_proj(y))
-        return y, (key, value)
-
-    @staticmethod
-    def create_additive_causal_mask(N: int, dtype: mx.Dtype = mx.float32):
-        return mx.tril(mx.ones([N, N])).reshape(1, 1, N, N).astype(dtype)
-
-
-class MLP(nn.Module):
-
-    def __init__(self, config):
-        f"""
-        Initializes the Multi-Layer Perceptron (MLP) layer.
-
-        Args:
-            config (GPTConfig): An instance of the configuration class
-                specifying the hyperparameters for the MLP layer.
-
-        Attributes:
-            c_fc (nn.Linear): Linear layer for fully connected transformations.
-            gelu (nn.GELU): GELU activation function.
-            c_proj (nn.Linear): Linear layer for output projection.
-            dropout (nn.Dropout): Dropout layer for regularization.
-
-        Notes:
-            - Ensure that the `config` parameter is an instance of `MLPConfig`.
-            - The configuration class should contain the necessary hyperparameters for
-              configuring the MLP layer.
-            - The `c_fc` layer performs a fully connected transformation.
-            - The `gelu` layer applies the GELU activation function.
-            - The `c_proj` layer handles the output projection.
-            - The `dropout` layer applies dropout regularization.
-        """
-        super().__init__()
-        self.c_fc    = nn.Linear(config.n_embd, 4 * config.n_embd, bias=config.bias)
-        self.gelu    = nn.GELU()
-        self.c_proj  = nn.Linear(4 * config.n_embd, config.n_embd, bias=config.bias)
-        self.dropout = nn.Dropout(config.dropout)
-
-    def __call__(self, x):
-        x = self.c_fc(x)
-        x = self.gelu(x)
-        x = self.c_proj(x)
-        x = self.dropout(x)
-        return x
-
-
-class Block(nn.Module):
-
-    def __init__(self, config):
-        """
-        Initializes a block in a transformer architecture.
-
-        Args:
-            config (BlockConfig): An instance of the configuration class
-                specifying the hyperparameters for the block.
-
-        Attributes:
-            ln_1 (LayerNorm): Layer normalization for the first sub-block.
-            attn (CausalSelfAttention): Causal Self-Attention sub-block.
-            ln_2 (LayerNorm): Layer normalization for the second sub-block.
-            mlp (MLP): Multi-Layer Perceptron sub-block.
-
-        Notes:
-            - Ensure that the `config` parameter is an instance of `BlockConfig`.
-            - The configuration class should contain the necessary hyperparameters for
-              configuring the block.
-            - The `ln_1` layer performs layer normalization for the first sub-block.
-            - The `attn` layer represents the Causal Self-Attention sub-block.
-            - The `ln_2` layer performs layer normalization for the second sub-block.
-            - The `mlp` layer represents the Multi-Layer Perceptron sub-block.
-        """
-        super().__init__()
-        self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
-        self.attn = CausalSelfAttention(config)
-        self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
-        self.mlp = MLP(config)
-
-    def __call__(self, x, mask, cache=None):
-        att, cache = self.attn(self.ln_1(x), mask, cache)
-        x = x + att
-        x = x + self.mlp(self.ln_2(x))
-        return x, cache
+from mlx.utils import tree_flatten, tree_map_with_path
 
 
 @dataclass
@@ -212,23 +27,99 @@ class GPTConfig:
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
 
 
-class GPT(nn.Module):
-    def __init__(self, config):
-        """
-        Initializes a GPT (Generative Pre-trained Transformer) model.
+def causal_mask(T_q: int, T_kv: int, dtype=mx.float32):
+    """Additive causal mask where query i (the last T_q positions) may attend to keys 0..T_kv-T_q+i."""
+    return mx.triu(mx.full((T_q, T_kv), -mx.inf, dtype=dtype), k=T_kv - T_q + 1)
 
-        Args:
-            config (GPTConfig): An instance of the configuration class
-                specifying the hyperparameters for the GPT model.
 
-        Attributes:
-            config (GPTConfig): Configuration instance containing model hyperparameters.
-            embedding (nn.Embedding): Embedding layer for input tokens.
-            transformer (List[Block]): List of transformer blocks.
-            out_proj (nn.Linear): Linear layer for output projection.
-        """
+class CausalSelfAttention(nn.Module):
+
+    def __init__(self, config: GPTConfig):
         super().__init__()
+        assert config.n_embd % config.n_head == 0
+        # key, query, value projections for all heads, but in a batch
+        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=config.bias)
+        # output projection
+        self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+        # regularization
+        self.attn_dropout = nn.Dropout(config.dropout)
+        self.resid_dropout = nn.Dropout(config.dropout)
+        self.n_head = config.n_head
+        self.n_embd = config.n_embd
+        self.dropout = config.dropout
 
+    def __call__(self, x, cache=None):
+        B, T, C = x.shape # batch size, sequence length, embedding dimensionality (n_embd)
+        hs = C // self.n_head
+
+        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
+        q, k, v = mx.split(self.c_attn(x), 3, axis=-1)
+        q = q.reshape(B, T, self.n_head, hs).transpose(0, 2, 1, 3) # (B, nh, T, hs)
+        k = k.reshape(B, T, self.n_head, hs).transpose(0, 2, 1, 3) # (B, nh, T, hs)
+        v = v.reshape(B, T, self.n_head, hs).transpose(0, 2, 1, 3) # (B, nh, T, hs)
+
+        if cache is not None:
+            k_cache, v_cache = cache
+            k = mx.concatenate([k_cache, k], axis=2)
+            v = mx.concatenate([v_cache, v], axis=2)
+
+        scale = 1.0 / math.sqrt(hs)
+        if self.training and self.dropout > 0.0:
+            # manual implementation of attention, needed for attention dropout
+            att = (q * scale) @ k.transpose(0, 1, 3, 2) # (B, nh, T, T_kv)
+            att = att + causal_mask(T, k.shape[2], att.dtype)
+            att = mx.softmax(att.astype(mx.float32), axis=-1).astype(q.dtype)
+            att = self.attn_dropout(att)
+            y = att @ v # (B, nh, T, T_kv) x (B, nh, T_kv, hs) -> (B, nh, T, hs)
+        else:
+            # fused attention kernel; "causal" aligns the mask to the last T_kv keys
+            y = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=scale, mask="causal" if T > 1 else None
+            )
+        y = y.transpose(0, 2, 1, 3).reshape(B, T, C) # re-assemble all head outputs side by side
+
+        # output projection
+        y = self.resid_dropout(self.c_proj(y))
+        return y, (k, v)
+
+
+class MLP(nn.Module):
+
+    def __init__(self, config: GPTConfig):
+        super().__init__()
+        self.c_fc    = nn.Linear(config.n_embd, 4 * config.n_embd, bias=config.bias)
+        self.gelu    = nn.GELU(approx="precise") # tanh approximation, as in GPT-2
+        self.c_proj  = nn.Linear(4 * config.n_embd, config.n_embd, bias=config.bias)
+        self.dropout = nn.Dropout(config.dropout)
+
+    def __call__(self, x):
+        x = self.c_fc(x)
+        x = self.gelu(x)
+        x = self.c_proj(x)
+        x = self.dropout(x)
+        return x
+
+
+class Block(nn.Module):
+
+    def __init__(self, config: GPTConfig):
+        super().__init__()
+        self.ln_1 = nn.LayerNorm(config.n_embd, bias=config.bias)
+        self.attn = CausalSelfAttention(config)
+        self.ln_2 = nn.LayerNorm(config.n_embd, bias=config.bias)
+        self.mlp = MLP(config)
+
+    def __call__(self, x, cache=None):
+        att, cache = self.attn(self.ln_1(x), cache)
+        x = x + att
+        x = x + self.mlp(self.ln_2(x))
+        return x, cache
+
+
+class GPT(nn.Module):
+
+    def __init__(self, config: GPTConfig):
+        super().__init__()
         assert config.vocab_size is not None
         assert config.block_size is not None
         self.config = config
@@ -237,130 +128,132 @@ class GPT(nn.Module):
         self.wpe = nn.Embedding(config.block_size, config.n_embd)
         self.drop = nn.Dropout(config.dropout)
         self.transformer = [Block(config) for _ in range(config.n_layer)]
-        self.ln_f = LayerNorm(config.n_embd, bias=config.bias)
-        self.out_proj = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+        self.ln_f = nn.LayerNorm(config.n_embd, bias=config.bias)
+        # the output projection is tied to the token embedding (self.wte.as_linear), as in GPT-2 and nanoGPT
 
-    def _sample_next_token(self, x, temperature):
-        logits = mx.expand_dims(x[:, -1], axis=0) @ self.wte.weight.T
-        y = logits[:, -1, :]
-        y = mx.random.categorical(y * (1 / temperature))
-        return y
+        self._init_weights()
 
-    def generate(self, idx: mx.array, max_new_tokens=256, temperature=1.0, top_k=None):
+    def _init_weights(self):
+        # GPT-2 / nanoGPT init: N(0, 0.02) for weights, zeros for biases, ones for LayerNorm scales,
+        # and a scaled N(0, 0.02 / sqrt(2 * n_layer)) for the residual projections
+        std = 0.02
+        proj_std = 0.02 / math.sqrt(2 * self.config.n_layer)
+
+        def init(path, p):
+            if path.endswith("bias"):
+                return mx.zeros_like(p)
+            if ".ln_" in path or path.startswith("ln_"):
+                return mx.ones_like(p)
+            s = proj_std if path.endswith("c_proj.weight") else std
+            return mx.random.normal(p.shape, dtype=p.dtype) * s
+
+        self.update(tree_map_with_path(init, self.parameters()))
+
+    def num_params(self, non_embedding=True):
         """
-        Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
-        the sequence max_new_tokens times, feeding the predictions back into the model each time.
-        Most likely you'll want to make sure to be in model.eval() mode of operation for this.
+        Return the number of parameters in the model.
+        For non-embedding count (default), the position embeddings get subtracted.
+        The token embeddings would too, except due to the parameter sharing these
+        params are actually used as weights in the final layer, so we include them.
         """
-        # Initialize the initial sequence context (idx)
-        idx = mx.zeros((1, 1), dtype=mx.int64)
-        
-        for _ in range(max_new_tokens):
-            # if the sequence context is growing too long we must crop it at block_size
-            # idx_cond = idx if idx[0].shape[1] <= self.config.block_size else idx[:, -self.config.block_size:]
-            idx_cond = idx if idx.shape[1] <= self.config.block_size else idx[:, -self.config.block_size:]
+        n_params = sum(p.size for _, p in tree_flatten(self.parameters()))
+        if non_embedding:
+            n_params -= self.wpe.weight.size
+        return n_params
 
-            # forward the model to get the logits for the index in the sequence
-            logits = self(idx_cond)
+    def __call__(self, idx, cache=None):
+        """
+        idx: (B, T) integer token ids. cache: optional list of per-layer (k, v) from a previous call.
+        Returns (logits of shape (B, T, vocab_size), new per-layer cache).
+        """
+        B, T = idx.shape
+        offset = 0 if cache is None else cache[0][0].shape[2]
+        assert offset + T <= self.config.block_size, (
+            f"Cannot forward sequence of length {offset + T}, block size is only {self.config.block_size}"
+        )
+        pos = mx.arange(offset, offset + T)
 
-            # pluck the logits at the final step and scale by desired temperature
-            logits = logits[:, -1, :] / temperature
-
-            # optionally crop the logits to only the top k options
-            if top_k is not None:
-                v, _ = custom_topk(logits, min(top_k, logits.shape[-1]))
-
-                v_shape = v.shape
-
-                # Compute the index of the last element along the second dimension of v
-                last_index = v_shape[1] - 1
-
-                # Use MLX.take to extract the last element along the second dimension of v
-                last_element = mx.take(v, mx.array([last_index]))
-
-                # Expand the last element to match the shape of logits for broadcasting
-                v_last_expanded = mx.expand_dims(last_element, axis=1)
-
-                # Replace values with -1e9 where mask is True
-                mask = logits < v_last_expanded
-                inf_tensor = mx.ones_like(logits) * float('-1e9')
-                logits = (mask * logits) + ((1 - mask) * inf_tensor)
-
-            # apply softmax to convert logits to (normalized) probabilities
-            probs = mx.softmax(logits)
-
-            # Sample from the distribution
-            idx_next = mx.random.categorical(probs, 1)
-
-            # Append sampled index to the running sequence
-            idx = mx.concatenate([idx, mx.expand_dims(idx_next, axis=0)], axis=1)
-
-        return idx
-
-    def _forward_transformer(
-        self, x: mx.array, pos: mx.array, mask=None, cache=None, build_cache=False
-    ):
-        tok_emb = self.wte(x)
-        pos_emb = self.wpe(pos)
+        tok_emb = self.wte(idx) # token embeddings of shape (B, T, n_embd)
+        pos_emb = self.wpe(pos) # position embeddings of shape (T, n_embd)
         x = self.drop(tok_emb + pos_emb)
-        kv_cache = []
 
-        if cache is not None:
-            for i in range(len(cache)):
-                x, cache[i] = self.transformer[i](x, mask=None, cache=cache[i])
-        else:
-            for block in self.transformer:
-                x, curr_cache = block(x, mask=mask)
-                if build_cache:
-                    kv_cache.append(curr_cache)
-
+        new_cache = []
+        for i, block in enumerate(self.transformer):
+            x, layer_cache = block(x, None if cache is None else cache[i])
+            new_cache.append(layer_cache)
         x = self.ln_f(x)
-        return x, kv_cache if build_cache else cache
+        logits = self.wte.as_linear(x)
+        return logits, new_cache
 
-    def __call__(self, x):
-        b, t = x.shape
-        assert (
-            t <= self.config.block_size
-        ), f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
-        pos = mx.arange(0, t, 1, dtype=x.dtype)
-        mask = CausalSelfAttention.create_additive_causal_mask(x.shape[1])
+    @staticmethod
+    def sample_next(logits, temperature=1.0, top_k=None):
+        """Sample token ids of shape (B,) from logits of shape (B, vocab_size)."""
+        if temperature == 0.0:
+            return mx.argmax(logits, axis=-1)
+        logits = logits.astype(mx.float32) / temperature
+        if top_k is not None and top_k < logits.shape[-1]:
+            # keep only the top_k most likely tokens
+            kth = mx.topk(logits, top_k, axis=-1).min(axis=-1, keepdims=True)
+            logits = mx.where(logits < kth, -mx.inf, logits)
+        return mx.random.categorical(logits, axis=-1)
 
-        x, _ = self._forward_transformer(x, pos, mask=mask)
-        return self.out_proj(x)
-        
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+        """
+        Take a conditioning sequence of indices idx (shape (B, T)) and complete the sequence
+        max_new_tokens times, feeding the predictions back into the model each time.
+        Uses a KV cache; once the context reaches block_size it is cropped and recomputed,
+        the same behavior as nanoGPT. Call model.eval() first so dropout is off.
+        """
+        block_size = self.config.block_size
+        tokens = idx
+        next_input = idx[:, -block_size:]
+        cache = None
+        for _ in range(max_new_tokens):
+            if cache is not None and cache[0][0].shape[2] + next_input.shape[1] > block_size:
+                # the context is full: crop it to the last block_size tokens and start over
+                cache = None
+                next_input = tokens[:, -block_size:]
+            logits, cache = self(next_input, cache=cache)
+            next_token = self.sample_next(logits[:, -1, :], temperature, top_k)
+            next_input = next_token[:, None].astype(tokens.dtype)
+            tokens = mx.concatenate([tokens, next_input], axis=1)
+            mx.eval(tokens, cache)
+        return tokens
 
-def custom_topk(input, k):
-    """
-    Custom implementation of top-k function in MLX.
-    :param input: The input tensor.
-    :param k: The number of elements to keep.
-    :return: A tuple containing the top-k values and their indices.
-    """
-    # Flatten the input tensor along the last dimension
-    flat_input = mx.reshape(input, (-1,))
+    @classmethod
+    def from_pretrained(cls, model_type, override_args=None):
+        """Load OpenAI GPT-2 weights (gpt2, gpt2-medium, gpt2-large, gpt2-xl) from the Hugging Face Hub."""
+        assert model_type in {"gpt2", "gpt2-medium", "gpt2-large", "gpt2-xl"}
+        override_args = override_args or {}
+        # only dropout can be overridden, see nanoGPT
+        assert all(k == "dropout" for k in override_args)
+        from huggingface_hub import hf_hub_download
 
-    # Sort the flattened input tensor in descending order
-    sorted_indices = mx.argsort(flat_input)
-    sorted_indices = mx.take(sorted_indices, mx.arange(sorted_indices.size - 1, -1, -1))
+        print(f"loading weights from pretrained gpt: {model_type}")
+        config_args = {
+            "gpt2":        dict(n_layer=12, n_head=12, n_embd=768),  # 124M params
+            "gpt2-medium": dict(n_layer=24, n_head=16, n_embd=1024), # 350M params
+            "gpt2-large":  dict(n_layer=36, n_head=20, n_embd=1280), # 774M params
+            "gpt2-xl":     dict(n_layer=48, n_head=25, n_embd=1600), # 1558M params
+        }[model_type]
+        config_args.update(vocab_size=50257, block_size=1024, bias=True)
+        config_args.update(override_args)
+        model = cls(GPTConfig(**config_args))
 
-    # Slice the sorted indices to get the top-k indices
-    topk_indices = custom_slice(sorted_indices, start=0, end=k)
-    
-    # Gather the top-k values using the top-k indices
-    topk_values = mx.take(flat_input, topk_indices)
-    
-    return mx.expand_dims(topk_values, axis=0), mx.expand_dims(topk_indices,  axis=0)
-
-
-def custom_slice(indices, start, end):
-    """
-    Custom implementation of slice operation for indices.
-    :param indices: The sorted indices tensor.
-    :param start: The starting index for slicing.
-    :param end: The ending index for slicing.
-    :return: The sliced indices tensor.
-    """
-    # Take the range of indices from start to end
-    sliced_indices = mx.take(indices, mx.arange(start, end))
-    return sliced_indices
-    
+        path = hf_hub_download(f"openai-community/{model_type}", "model.safetensors")
+        hf = mx.load(path)
+        # OpenAI checkpoints use a Conv1D module, so these weights are stored as (in, out)
+        transposed = ("attn.c_attn.weight", "attn.c_proj.weight", "mlp.c_fc.weight", "mlp.c_proj.weight")
+        weights = {}
+        for k, v in hf.items():
+            k = k.removeprefix("transformer.")
+            if k.endswith(".attn.bias") or k.endswith(".attn.masked_bias") or k == "lm_head.weight":
+                continue # causal-mask buffers, and the lm_head, which is tied to wte
+            if k.endswith(transposed):
+                v = v.T
+            if k.startswith("h."):
+                k = "transformer." + k[2:]
+            weights[k] = v
+        model.load_weights(list(weights.items()), strict=True)
+        mx.eval(model.parameters())
+        return model
