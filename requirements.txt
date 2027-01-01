@@ -1,0 +1,9 @@
+mlx>=0.29
+numpy>=1.26
+tiktoken>=0.7
+huggingface_hub>=0.24 # to load OpenAI GPT-2 weights
+requests # data/shakespeare/prepare.py
+tqdm
+tensorboardX # optional logging
+datasets>=2.19 # only for data/openwebtext/prepare.py
+pytest # only for tests/
